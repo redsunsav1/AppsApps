@@ -4873,7 +4873,10 @@ async function uploadFileToAmoCRM(file, fallbackPrefix = 'file') {
   });
   const sessionData = await readJsonResponse(sessionResponse);
   if (!sessionResponse.ok || !sessionData.upload_url) {
-    throw new Error(`AmoCRM file session failed: ${sessionResponse.status} ${JSON.stringify(sessionData)}`);
+    const hint = sessionResponse.status === 403
+      ? ' У интеграции должен быть включён «Доступ к файлам»; после изменения прав выпустите новый токен.'
+      : sessionResponse.status === 401 ? ' Проверьте AMOCRM_TOKEN и срок действия токена.' : '';
+    throw new Error(`AmoCRM file session failed: ${sessionResponse.status}.${hint}`);
   }
 
   let uploadUrl = resolveAmoUrl(sessionData.upload_url, driveUrl);
@@ -4890,6 +4893,9 @@ async function uploadFileToAmoCRM(file, fallbackPrefix = 'file') {
     const partData = await readJsonResponse(partResponse);
     if (!partResponse.ok) {
       throw new Error(`AmoCRM file upload failed: ${partResponse.status} ${JSON.stringify(partData)}`);
+    }
+    if (offset + chunk.length < file.buffer.length && !partData.next_url) {
+      throw new Error('AmoCRM file upload: не получен адрес следующей части файла');
     }
     if (partData.next_url) {
       uploadUrl = resolveAmoUrl(partData.next_url, driveUrl);
@@ -5255,8 +5261,14 @@ async function attachNoteToAmoCRM(leadId, text, files = [], fallbackPrefix = 'do
   const fileList = Array.isArray(files) ? files.filter(Boolean) : (files ? [files] : []);
   const problems = [];
   try {
-    await addAmoCRMLeadNote(leadId, { note_type: 'common', params: { text } });
-    console.log(`📎 AmoCRM: примечание добавлено к лиду ${leadId}`);
+    // Сбой текстового примечания не должен отменять передачу самого паспорта.
+    try {
+      await addAmoCRMLeadNote(leadId, { note_type: 'common', params: { text } });
+      console.log(`📎 AmoCRM: примечание добавлено к лиду ${leadId}`);
+    } catch (e) {
+      console.error('AmoCRM text note error:', e.message);
+      problems.push(`текстовое примечание: ${e.message}`);
+    }
 
     if (!fileList.length) return;
     if (!isAmoCRMFileUploadEnabled()) {

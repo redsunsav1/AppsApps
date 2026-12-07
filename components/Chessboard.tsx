@@ -136,7 +136,9 @@ const ChessboardModal: React.FC<ChessboardProps> = ({ onClose, projects, isAdmin
                     status: u.status,
                     floor: u.floor,
                     layoutImage: u.plan_image_url,
-                    section: u.section || null,
+                    section: u.building
+                        ? [`Корпус ${u.building}`, u.section && `секция ${u.section}`].filter(Boolean).join(' · ')
+                        : u.section || null,
                     bookingAgentName: u.booking_agent_name ? `${u.booking_agent_name}${u.booking_agent_last_name ? ' ' + u.booking_agent_last_name : ''}` : undefined,
                     bookingAgentPhone: u.booking_agent_phone || undefined,
                     bookingAgentCompany: u.booking_agent_company || undefined,
@@ -544,8 +546,12 @@ const ChessboardModal: React.FC<ChessboardProps> = ({ onClose, projects, isAdmin
                                 )}
 
                                 {/* Section tabs */}
-                                {sections.length > 1 && (
+                                {(sections.length > 1 || (sections.length === 1 && units.some(unit => !unit.section))) && (
                                     <div className="flex gap-2 mb-4 overflow-x-auto pb-1 sticky top-0 bg-brand-cream/95 z-20 pt-1 backdrop-blur-sm">
+                                        {units.some(unit => !unit.section) && <button
+                                            onClick={() => setActiveSection(null)}
+                                            className="px-4 py-2 rounded-xl text-xs font-bold whitespace-nowrap bg-white border border-brand-light"
+                                        >Все</button>}
                                         {sections.map(sec => (
                                             <button
                                                 key={sec}

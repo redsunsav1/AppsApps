@@ -46,7 +46,7 @@ chmod 600 "$WORK/pg/server.key"
 
 start_server() {
   (cd "$ROOT" && PORT=$APP_PORT DATABASE_URL="$TEST_DATABASE_URL" BOT_TOKEN=123:test NODE_ENV=development \
-    GOLD_HOLD_DAYS=30 TELEGRAM_SYNC_BOT_PROFILE=off TELEGRAM_UPDATES=webhook \
+    SALES_CUTOVER_PROJECT_IDS=sales-legacy GOLD_HOLD_DAYS=30 TELEGRAM_SYNC_BOT_PROFILE=off TELEGRAM_UPDATES=webhook \
     PROFITBASE_BASE_URL="http://127.0.0.1:${TEST_PB_PORT:-18092}" PROFITBASE_API_KEY=key-1 PROFITBASE_MIN_INTERVAL_MS=0 \
     PD_OPERATOR_NAME='ООО Тест' PD_OPERATOR_ADDRESS='г. Астрахань' PD_CONTACT_EMAIL=pd@example.test \
     exec node server.js >>"$WORK/server.log" 2>&1) &
@@ -67,7 +67,7 @@ kill "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null || true
 start_server            # миграции поверх тестовых данных (старое золото → журнал)
 
 status=0
-for t in shop access security booking; do
+for t in shop access security booking salesOffice; do
   echo "── $t"
   node "$ROOT/tests/e2e/$t.test.mjs" || status=1
 done

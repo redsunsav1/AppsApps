@@ -1,10 +1,11 @@
 import React from 'react';
-import { Trophy, Calendar, Calculator, ArrowRight } from 'lucide-react';
+import { Trophy, Calendar, Calculator, ArrowRight, Building2 } from 'lucide-react';
 
 export type SectionView = 'hub' | 'leaderboard' | 'calendar' | 'mortgage';
 
 interface SectionsHubProps {
   onNavigate: (view: SectionView) => void;
+  onOpenSales?: () => void;
 }
 
 const CARDS = [
@@ -34,7 +35,7 @@ const CARDS = [
   },
 ];
 
-const SectionsHub: React.FC<SectionsHubProps> = ({ onNavigate }) => {
+const SectionsHub: React.FC<SectionsHubProps> = ({ onNavigate, onOpenSales }) => {
   return (
     <div className="pb-36 pt-6 animate-fade-in">
       <header className="px-6 mb-6">
@@ -43,6 +44,12 @@ const SectionsHub: React.FC<SectionsHubProps> = ({ onNavigate }) => {
       </header>
 
       <div className="px-4 space-y-4">
+        {onOpenSales && <button onClick={onOpenSales} className="w-full flex items-center gap-4 p-5 rounded-2xl border border-brand-light bg-white shadow-sm text-left">
+          <div className="w-14 h-14 rounded-2xl flex items-center justify-center bg-amber-100 text-amber-800 shrink-0"><Building2 size={28} /></div>
+          <div className="flex-1"><h3 className="font-extrabold text-brand-black text-lg">Кабинет продаж</h3>
+            <p className="text-brand-grey text-sm">Шахматка, цены и входящие</p></div>
+          <ArrowRight size={20} className="text-brand-grey shrink-0" />
+        </button>}
         {CARDS.map((card) => (
           <button
             key={card.key}

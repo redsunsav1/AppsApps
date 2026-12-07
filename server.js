@@ -15,7 +15,9 @@ import { ensureGoldSchema, addGold, voidGoldEntry, goldSummary, goldHistory, GOL
 import { verifyDealInAmo } from './server/dealVerification.js';
 import { createPollingStatus, startTelegramPolling, startMaxPolling } from './server/botPolling.js';
 import { formatBookingConflictAlert, CONFLICT_IGNORED_STAGES } from './server/bookingConflict.js';
-import { isLeadOnBookingEnabled, isCloseReleasedEnabled, AMO_STATUS_CLOSED_LOST, preliminaryLeadNote, releasedLeadNote } from './server/amoBookingLead.js';
+import { isLeadOnBookingEnabled, isCloseReleasedEnabled, AMO_STATUS_CLOSED_LOST, buildLeadContacts, buildLeadName, preliminaryLeadNote, releasedLeadNote } from './server/amoBookingLead.js';
+import { initSalesOffice, registerSalesOffice } from './server/salesOffice.js';
+import { salesAmoConfig, syncSalesAmo } from './server/salesAmo.js';
 import { createProfitbaseClient } from './server/profitbase.js';
 import { ensurePrizeSchema, seedPrizeCatalog, publicProduct } from './server/prizes.js';
 import { auditUsers } from './server/userAudit.js';
@@ -1539,6 +1541,7 @@ const initDb = async () => {
     await pool.query('CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log (created_at DESC);');
     await pool.query('CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log (actor_user_id);');
     await pool.query('CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log (action);');
+    await initSalesOffice(pool);
 
     // Обновляем developer_name для известных проектов
     await pool.query(`UPDATE projects SET developer_name = 'ООО СЗ «ХОРОШОЗДЕСЬ»' WHERE id = 'mnh' AND developer_name IS NULL`);
@@ -1840,6 +1843,8 @@ async function markFeedChecked(projectId) {
 async function syncProjectWithXmlUnsafe(projectId, url, options = {}) {
   // force=true — полный пересбор независимо от валидаторов (кнопка «Пересинхронизировать»)
   const force = options.force === true;
+  const ownership = await pool.query('SELECT local_inventory FROM projects WHERE id = $1', [projectId]);
+  if (ownership.rows[0]?.local_inventory) return { skipped: true, reason: 'local_inventory', savedCount: 0 };
   console.log(`🔄 Syncing ${projectId} from ${safeFeedLabel(url)}${force ? ' (force)' : ''}`);
 
   // Валидаторы прошлой загрузки: ETag/Last-Modified — чтобы сервер застройщика
@@ -2149,7 +2154,9 @@ async function syncProjectWithXmlUnsafe(projectId, url, options = {}) {
   }
   reportedShrunkenFeed.delete(projectId);
 
-  await withTransaction(async (client) => {
+  const imported = await withTransaction(async (client) => {
+    const ownership = await client.query('SELECT local_inventory FROM projects WHERE id = $1 FOR UPDATE', [projectId]);
+    if (!ownership.rowCount || ownership.rows[0].local_inventory) return false;
     // Квартиры с активной бронью не удаляем, даже если они пропали из фида:
     // иначе бронь осталась бы ссылаться в пустоту и риелтор увидел бы «кв. undefined».
     // Такая квартира просто сохраняет последние известные данные.
@@ -2188,7 +2195,9 @@ async function syncProjectWithXmlUnsafe(projectId, url, options = {}) {
     const savedRes = await client.query('SELECT status, count(*) as c FROM units WHERE project_id = $1 GROUP BY status', [projectId]);
     savedStatuses = {};
     for (const r of savedRes.rows) savedStatuses[r.status] = parseInt(r.c);
+    return true;
   });
+  if (!imported) return { skipped: true, reason: 'local_inventory', savedCount: 0 };
 
   // Конфликт: у нас активная бронь, а застройщик уже продал квартиру.
   // Сообщаем админу один раз на квартиру — синхронизация идёт каждые 5 минут,
@@ -2362,7 +2371,8 @@ async function expireOverdueBookings() {
     const unitIds = [...new Set(result.rows.map(r => r.unit_id).filter(Boolean))];
     await client.query(
       `UPDATE bookings
-       SET stage = 'CANCELLED', expired_at = NOW(), cancel_reason = $2
+       SET stage = 'CANCELLED', expired_at = NOW(), cancel_reason = $2,
+           sales_amo_release_pending = EXISTS (SELECT 1 FROM projects p WHERE p.id = bookings.project_id AND p.local_inventory)
        WHERE id = ANY($1::int[])`,
       // Причина считается от реального срока, а не хардкодом 'expired_3_days':
       // при смене BOOKING_HOLD_HOURS в аудите не останется вранья.
@@ -2420,7 +2430,7 @@ let lastXmlSyncAt = null;
 const FEED_SYNC_CRON = process.env.FEED_SYNC_CRON || '*/15 * * * *';
 cron.schedule(FEED_SYNC_CRON, async () => {
   try {
-    const res = await pool.query('SELECT id, feed_url FROM projects WHERE feed_url IS NOT NULL AND COALESCE(is_archived, FALSE) = FALSE');
+    const res = await pool.query('SELECT id, feed_url FROM projects WHERE feed_url IS NOT NULL AND NOT local_inventory AND COALESCE(is_archived, FALSE) = FALSE');
     for (const project of res.rows) {
       if (!project.feed_url) continue;
       try {
@@ -2451,7 +2461,8 @@ cron.schedule('*/15 * * * *', async () => {
     const pending = await pool.query(`
       SELECT b.id FROM bookings b
       LEFT JOIN units un ON un.id = b.unit_id
-      WHERE b.passport_sent = TRUE AND COALESCE(b.profitbase_reserved, FALSE) = FALSE
+      LEFT JOIN projects p ON p.id = b.project_id
+      WHERE NOT COALESCE(p.local_inventory, FALSE) AND b.passport_sent = TRUE AND COALESCE(b.profitbase_reserved, FALSE) = FALSE
         AND COALESCE(b.stage, 'INIT') NOT IN ('CANCELLED', 'COMPLETE')
         AND COALESCE(un.status, '') != 'SOLD'
       ORDER BY b.id LIMIT 20`);
@@ -4213,6 +4224,19 @@ app.post('/api/admin/user-orders', async (req, res) => {
 // =============================================
 // API: ШАХМАТКА
 // =============================================
+const getSalesAmoConfig = () => salesAmoConfig();
+const runSalesAmo = () => syncSalesAmo(pool, getSalesAmoConfig());
+cron.schedule('* * * * *', () => runSalesAmo().catch(error => console.error('Sales amoCRM:', error.message)));
+registerSalesOffice(app, {
+  pool, transaction: withTransaction, audit: logAudit, getAmoConfig: getSalesAmoConfig, syncAmo: runSalesAmo,
+  createBookingLead: createPreliminaryAmoLead, holdHours: BOOKING_HOLD_HOURS,
+  getAmoStatusName: id => amocrmStatusNames[id] || null,
+  authorize: async req => {
+    const actor = await resolveDbUser(req.get('x-init-data') || '');
+    return isStaff(actor) && adminPinOk(req) ? actor : null;
+  },
+});
+
 app.get('/api/projects', requireRegisteredRequest, async (req, res) => {
   try {
     // Риелтор не должен видеть распроданный проект в списке; админу он нужен —
@@ -4332,6 +4356,7 @@ app.post('/api/projects/:id/resync', async (req, res) => {
     if (!await isAdminRequest(req)) return res.status(403).json({ error: 'Forbidden' });
     const project = (await pool.query('SELECT * FROM projects WHERE id = $1', [req.params.id])).rows[0];
     if (!project) return res.status(404).json({ error: 'Project not found' });
+    if (project.local_inventory) return res.status(409).json({ error: 'ЖК использует собственный каталог' });
     if (!project.feed_url) return res.status(400).json({ error: 'No feed_url saved' });
     // Ручной ресинк всегда полный: админ нажимает эту кнопку именно тогда,
     // когда хочет пересобрать шахматку, а не «проверить, не изменилось ли».
@@ -4381,13 +4406,14 @@ app.post('/api/sync-xml-url', async (req, res) => {
     if (!await isAdminRequest(req)) return res.status(403).json({ error: 'Forbidden: admin only' });
     const { url, projectId, projectName } = req.body;
     if (!url || !projectId) return res.status(400).json({ error: 'No URL or ProjectID' });
-    // Создаём проект если не существует (upsert)
-    await pool.query(
+    // Собственный каталог нельзя снова подключить к входящему фиду.
+    const changed = await pool.query(
       `INSERT INTO projects (id, name, floors, units_per_floor, feed_url)
        VALUES ($1, $2, 1, 1, $3)
-       ON CONFLICT (id) DO UPDATE SET feed_url = $3`,
+       ON CONFLICT (id) DO UPDATE SET feed_url = $3 WHERE NOT projects.local_inventory`,
       [projectId, projectName || projectId, url]
     );
+    if (!changed.rowCount) return res.status(409).json({ error: 'ЖК использует собственный каталог' });
     const diag = await syncProjectWithXml(projectId, url);
     const count = typeof diag === 'object' ? diag.savedCount : diag;
     res.json({ success: true, count, projectId, diag });
@@ -5049,62 +5075,66 @@ function alertAmoCRMFailure(text) {
 
 // options.buyer — данные покупателя. Передаются только когда есть его согласие
 // (паспорт загружен); в предварительной сделке их нет.
-async function syncToAmoCRM(booking, userData, unitData, options = {}) {
-  const AMOCRM_SUBDOMAIN = process.env.AMOCRM_SUBDOMAIN;
-  const AMOCRM_TOKEN = process.env.AMOCRM_TOKEN;
-  if (!AMOCRM_SUBDOMAIN || !AMOCRM_TOKEN) { console.warn('⚠️ AmoCRM не настроен.'); return null; }
+async function syncToAmoCRM(booking, userData = {}, unitData, options = {}) {
+  const account = getSalesAmoConfig();
+  if (!account.account || !account.token || !booking.id) return null;
+  if (booking.amocrm_lead_id) return booking.amocrm_lead_id;
 
-  // Защита от дубликатов: если лид уже создан для этого бронирования — не создаём повторно
-  if (booking.amocrm_lead_id) {
-    console.log(`⏩ AmoCRM: лид уже существует (ID=${booking.amocrm_lead_id}), пропускаем создание`);
-    return booking.amocrm_lead_id;
-  }
-  // Двойная проверка из БД (на случай race condition)
+  let saved;
   try {
-    const check = await pool.query('SELECT amocrm_lead_id FROM bookings WHERE id = $1', [booking.id]);
-    if (check.rows[0]?.amocrm_lead_id) {
-      console.log(`⏩ AmoCRM: лид найден в БД (ID=${check.rows[0].amocrm_lead_id}), пропускаем`);
-      return check.rows[0].amocrm_lead_id;
-    }
-  } catch {}
-
-  try {
-    // Получаем имя проекта
-    let projectName = unitData.project_id || '';
-    try {
-      const projRes = await pool.query('SELECT name FROM projects WHERE id = $1', [unitData.project_id]);
-      if (projRes.rows.length > 0) projectName = projRes.rows[0].name;
-    } catch {}
-
-    const customFields = buildAmoCRMCustomFields(unitData, projectName);
-    const leadData = [{
-      name: `Бронь: кв.${unitData.number}, ${unitData.rooms}-к, ${unitData.area}м², эт.${unitData.floor} — ${projectName}`,
-      price: parseInt(unitData.price) || 0,
-      ...(amocrmPipelineCache.pipelineId && { pipeline_id: amocrmPipelineCache.pipelineId }),
-      ...(amocrmPipelineCache.statusId && { status_id: amocrmPipelineCache.statusId }),
-      ...(customFields && { custom_fields_values: customFields }),
-      _embedded: { contacts: [{ first_name: userData.first_name || '', custom_fields_values: [{ field_code: 'PHONE', values: [{ value: userData.phone || '' }] }] }] }
-    }];
-    console.log(`📤 AmoCRM: отправка лида в ${AMOCRM_SUBDOMAIN}.amocrm.ru...`);
-    const response = await fetch(`https://${AMOCRM_SUBDOMAIN}.amocrm.ru/api/v4/leads/complex`, {
-      method: 'POST', headers: { 'Authorization': `Bearer ${AMOCRM_TOKEN}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify(leadData)
+    saved = await withTransaction(async db => {
+      // One outbound creation per booking, including simultaneous passport / retry.
+      await db.query("SELECT pg_advisory_xact_lock(hashtext('amo-booking'), $1::int)", [booking.id]);
+      const check = await db.query('SELECT stage, amocrm_lead_id FROM bookings WHERE id = $1', [booking.id]);
+      const current = check.rows[0];
+      if (!current || ['CANCELLED', 'COMPLETE'].includes(current.stage)) return null;
+      if (current.amocrm_lead_id) return { id: current.amocrm_lead_id };
+      const project = (await db.query('SELECT name, local_inventory FROM projects WHERE id = $1',
+        [unitData.project_id || booking.project_id])).rows[0];
+      const projectName = project?.name || unitData.project_id || booking.project_id;
+      const customFields = buildAmoCRMCustomFields(unitData, projectName);
+      const preferredStage = Number(process.env.SALES_AMO_BOOKING_STATUS_ID);
+      const pipelineId = project?.local_inventory && account.pipelineId ? account.pipelineId : amocrmPipelineCache.pipelineId;
+      const statusId = project?.local_inventory && account.pipelineId && Number.isSafeInteger(preferredStage) && preferredStage > 0
+        ? preferredStage : pipelineId === amocrmPipelineCache.pipelineId ? amocrmPipelineCache.statusId : null;
+      const agent = { name: userData.first_name || booking.user_name, company: userData.company || booking.user_company,
+        phone: userData.phone || booking.user_phone };
+      const buyer = options.buyer;
+      const contacts = project?.local_inventory ? buildLeadContacts({ agent, buyer }) : [{
+        first_name: userData.first_name || '',
+        custom_fields_values: [{ field_code: 'PHONE', values: [{ value: userData.phone || '' }] }],
+      }];
+      const leadData = [{
+        name: project?.local_inventory ? buildLeadName({ unit: unitData, projectName, agent, buyer })
+          : `Бронь: кв.${unitData.number}, ${unitData.rooms}-к, ${unitData.area}м², эт.${unitData.floor} — ${projectName}`,
+        price: project?.local_inventory ? Math.round(Number(unitData.price)) || 0 : parseInt(unitData.price, 10) || 0,
+        ...(pipelineId && { pipeline_id: pipelineId }),
+        ...(statusId && { status_id: statusId }),
+        ...(customFields && { custom_fields_values: customFields }),
+        _embedded: { contacts },
+      }];
+      const response = await fetchWithTimeout(`https://${account.account}.amocrm.ru/api/v4/leads/complex`, {
+        method: 'POST', headers: { Authorization: `Bearer ${account.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(leadData), redirect: 'error',
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const result = await response.json();
+      const leadId = result?.[0]?.id;
+      if (!/^\d+$/.test(String(leadId))) throw new Error('amoCRM не вернула ID сделки');
+      const linked = await db.query(
+        'UPDATE bookings SET amocrm_lead_id = $1, amocrm_synced = TRUE WHERE id = $2 RETURNING stage',
+        [String(leadId), booking.id]
+      );
+      return { id: leadId, cancelled: linked.rows[0]?.stage === 'CANCELLED' };
     });
-    const responseText = await response.text();
-    if (!response.ok) {
-      console.error(`❌ AmoCRM error ${response.status}: ${responseText}`);
-      alertAmoCRMFailure(`🚨 <b>AmoCRM не принял лид</b>\n\nБронь #${booking.id} (кв.${unitData.number || '?'}, ${unitData.project_id || '?'}).\nОтвет: HTTP ${response.status}.\nСделка сохранена в приложении, лид будет повторён автоматически.`);
-      return null;
-    }
-    const result = JSON.parse(responseText);
-    const leadId = result?.[0]?.id || null;
-    console.log(`✅ AmoCRM лид создан: ID=${leadId}`);
-    return leadId;
-  } catch (e) {
-    console.error('❌ AmoCRM sync error:', e.message);
-    alertAmoCRMFailure(`🚨 <b>Сбой отправки лида в AmoCRM</b>\n\nБронь #${booking.id}: ${e.message}\nСделка сохранена в приложении, лид будет повторён автоматически.`);
+  } catch (error) {
+    console.error('AmoCRM sync error:', error.message);
+    alertAmoCRMFailure(`🚨 <b>Сбой отправки сделки в amoCRM</b>\n\nБронь #${booking.id}. Сделка сохранена в приложении, отправка будет повторена.`);
     return null;
   }
+  if (saved?.cancelled) releaseAmoLeads([booking.id], 'cancelled_by_agent')
+    .catch(error => console.error('AmoCRM release after create:', error.message));
+  return saved?.id || null;
 }
 
 // =============================================
@@ -5134,7 +5164,7 @@ async function reserveInProfitbase(bookingId) {
             b.buyer_name, b.buyer_phone, b.user_name, b.user_phone, b.user_company,
             u.first_name, u.last_name, u.company, u.company_type, u.phone
      FROM bookings b LEFT JOIN units un ON un.id = b.unit_id LEFT JOIN users u ON u.id = b.user_id
-     WHERE b.id = $1`, [bookingId])).rows[0];
+     WHERE b.id = $1 AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = b.project_id AND p.local_inventory)`, [bookingId])).rows[0];
   if (!row || row.profitbase_reserved) return !!row?.profitbase_reserved;
   if (['CANCELLED', 'COMPLETE'].includes(row.stage || 'INIT') || row.unit_status === 'SOLD') return false;
   try {
@@ -5157,7 +5187,8 @@ async function releaseInProfitbase(bookingIds) {
   const rows = (await pool.query(
     `SELECT b.id, b.unit_id, un.status AS unit_status, un.number AS unit_number
      FROM bookings b LEFT JOIN units un ON un.id = b.unit_id
-     WHERE b.id = ANY($1::int[]) AND b.profitbase_reserved = TRUE`, [bookingIds])).rows;
+     WHERE b.id = ANY($1::int[]) AND b.profitbase_reserved = TRUE
+       AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = b.project_id AND p.local_inventory)`, [bookingIds])).rows;
   for (const row of rows) {
     try {
       if (row.unit_status !== 'SOLD') {
@@ -5180,22 +5211,16 @@ async function releaseBookingsOutside(bookingIds, reason) {
 // Предварительная сделка в amoCRM в момент брони: отдел продаж застройщика сразу
 // видит, что квартира занята. Без данных покупателя — они придут с паспортом.
 // Ошибка не мешает брони: недосозданный лид подхватит ретрай-крон.
-async function createPreliminaryAmoLead(bookingId) {
+async function createPreliminaryAmoLead(bookingId, buyer) {
   if (!process.env.AMOCRM_SUBDOMAIN || !process.env.AMOCRM_TOKEN) return null;
   const booking = (await pool.query('SELECT * FROM bookings WHERE id = $1', [bookingId])).rows[0];
-  if (!booking || booking.amocrm_lead_id) return booking?.amocrm_lead_id || null;
+  if (!booking || booking.amocrm_lead_id || ['CANCELLED', 'COMPLETE'].includes(booking.stage)) return booking?.amocrm_lead_id || null;
   const user = (await pool.query('SELECT * FROM users WHERE id = $1', [booking.user_id])).rows[0] || {};
   const unit = (await pool.query('SELECT * FROM units WHERE id = $1', [booking.unit_id])).rows[0] || { id: booking.unit_id, project_id: booking.project_id };
   // Застройщик уже продал квартиру — предварительная сделка только запутает отдел продаж
   if (unit.status === 'SOLD') return null;
-  const leadId = await syncToAmoCRM(booking, user, unit);
+  const leadId = await syncToAmoCRM(booking, user, unit, { buyer });
   if (!leadId) return null;
-  // Запоминаем лид, только если его ещё нет: паспорт мог успеть создать свой
-  const saved = await pool.query(
-    'UPDATE bookings SET amocrm_lead_id = $1, amocrm_synced = TRUE WHERE id = $2 AND amocrm_lead_id IS NULL RETURNING stage',
-    [String(leadId), bookingId]
-  );
-  if (saved.rows.length === 0) return leadId;
   let projectName = unit.project_id || booking.project_id;
   try {
     const pr = await pool.query('SELECT name FROM projects WHERE id = $1', [booking.project_id]);
@@ -5207,8 +5232,6 @@ async function createPreliminaryAmoLead(bookingId) {
     expiresAt: booking.expires_at,
   }), [], 'booking');
   logAudit(null, 'booking.amocrm_preliminary_lead', 'booking', bookingId, { lead_id: String(leadId) });
-  // Бронь успели снять, пока создавался лид, — сразу закрываем его
-  if (saved.rows[0]?.stage === 'CANCELLED') await releaseAmoLeads([bookingId], 'cancelled_by_agent');
   return leadId;
 }
 
@@ -5219,7 +5242,8 @@ async function releaseAmoLeads(bookingIds, reason) {
   const AMOCRM_TOKEN = process.env.AMOCRM_TOKEN;
   if (!AMOCRM_SUBDOMAIN || !AMOCRM_TOKEN || !bookingIds?.length) return;
   const rows = (await pool.query(
-    'SELECT id, amocrm_lead_id FROM bookings WHERE id = ANY($1::int[]) AND amocrm_lead_id IS NOT NULL',
+    `SELECT b.id, b.amocrm_lead_id FROM bookings b LEFT JOIN projects p ON p.id = b.project_id
+     WHERE b.id = ANY($1::int[]) AND b.amocrm_lead_id IS NOT NULL AND NOT COALESCE(p.local_inventory, FALSE)`,
     [bookingIds]
   )).rows;
   for (const row of rows) {
@@ -5752,11 +5776,12 @@ async function deliverPassport({ booking, unit, file, buyerName, buyerPhone, boo
            expires_at = NOW() + ($4::int * INTERVAL '1 hour'),
            reminder_12h_sent = FALSE,
            reminder_6h_sent = FALSE
-       WHERE id = $3
+       WHERE id = $3 AND COALESCE(stage, 'INIT') NOT IN ('CANCELLED', 'COMPLETE')
        RETURNING expires_at`,
       [buyerName, buyerPhone, bookingId, BOOKING_HOLD_HOURS]
     );
-    await client.query(`UPDATE units SET status = 'BOOKED' WHERE id = $1`, [booking.unit_id]);
+    if (!updatedRes.rowCount) throw { status: 409, msg: 'Бронь закрыта' };
+    await client.query(`UPDATE units SET status = 'BOOKED' WHERE id = $1 AND status <> 'SOLD'`, [booking.unit_id]);
     renewedExpiresAt = updatedRes.rows[0]?.expires_at || null;
   });
   // Паспорт у застройщика — квартира должна стать занятой и в его Profitbase
@@ -5783,7 +5808,9 @@ async function deliverPassport({ booking, unit, file, buyerName, buyerPhone, boo
         `📎 Паспорт: ${file ? file.originalname : 'отправлен на email'}`;
       await attachNoteToAmoCRM(leadId, noteText, file ? [file] : [], 'passport');
       // Квартира в карточке сделки (нужен виджет Profitbase в amoCRM застройщика)
-      if (profitbase.enabled && profitbase.config.linkDeals) {
+      if (profitbase.enabled && profitbase.config.linkDeals && !(await pool.query(
+        'SELECT local_inventory FROM projects WHERE id = $1', [unit.project_id || booking.project_id]
+      )).rows[0]?.local_inventory) {
         profitbase.linkDeal(booking.unit_id, leadId)
           .catch(e => console.warn(`Profitbase: квартира не привязана к сделке ${leadId}: ${e.message}`));
       }
@@ -5810,6 +5837,7 @@ app.post('/api/bookings/:id/consent-link', rateLimitByUser(60000, 20), async (re
     if (!booking) return res.status(404).json({ error: 'Бронь не найдена' });
     if (dbUser.id !== booking.user_id) return res.status(403).json({ error: 'Not your booking' });
     if (booking.passport_sent) return res.status(400).json({ error: 'Паспорт уже отправлен' });
+    if (['CANCELLED', 'COMPLETE'].includes(booking.stage)) return res.status(409).json({ error: 'Бронь закрыта' });
 
     // Действующую ссылку отдаём ту же: риелтор мог уже переслать её покупателю,
     // и повторное открытие QR не должно молча ломать отправленное сообщение.
@@ -6226,6 +6254,7 @@ app.post('/api/bookings/:id/passport', requireDocumentUploadEnabled, upload.sing
     const booking = bookingRes.rows[0];
 
     if (dbUser.id !== booking.user_id) return res.status(403).json({ error: 'Not your booking' });
+    if (['CANCELLED', 'COMPLETE'].includes(booking.stage)) return res.status(409).json({ error: 'Бронь закрыта' });
     if (booking.passport_sent) return res.status(400).json({ error: 'Паспорт уже отправлен' });
     // Согласие на обработку даёт покупатель, а не риелтор.
     if (!booking.buyer_consent) {
@@ -6261,11 +6290,12 @@ app.post('/api/bookings/:id/passport', requireDocumentUploadEnabled, upload.sing
              expires_at = NOW() + ($5::int * INTERVAL '1 hour'),
              reminder_12h_sent = FALSE,
              reminder_6h_sent = FALSE
-         WHERE id = $4
+         WHERE id = $4 AND COALESCE(stage, 'INIT') NOT IN ('CANCELLED', 'COMPLETE')
          RETURNING expires_at`,
         [buyerName, buyerPhone, consentTransfer === 'true' || consentTransfer === true, req.params.id, BOOKING_HOLD_HOURS]
       );
-      await client.query(`UPDATE units SET status = 'BOOKED' WHERE id = $1`, [booking.unit_id]);
+      if (!updatedRes.rowCount) throw { status: 409, msg: 'Бронь закрыта' };
+      await client.query(`UPDATE units SET status = 'BOOKED' WHERE id = $1 AND status <> 'SOLD'`, [booking.unit_id]);
       renewedExpiresAt = updatedRes.rows[0]?.expires_at || null;
     });
 
@@ -6294,6 +6324,7 @@ app.post('/api/bookings/:id/passport', requireDocumentUploadEnabled, upload.sing
     logAudit(dbUser, 'booking.passport_upload', 'booking', booking.id, { unit_id: booking.unit_id, email_sent: emailSent, file: req.file?.originalname || null });
     res.json({ success: true, emailSent, stage: 'PASSPORT_SENT', expiresAt: renewedExpiresAt });
   } catch (e) {
+    if (e.status) return res.status(e.status).json({ error: e.msg });
     console.error('Passport upload error:', e);
     res.status(500).json({ error: 'Server error' });
   }
@@ -6314,6 +6345,7 @@ app.post('/api/bookings/:id/documents', requireDocumentUploadEnabled, upload.arr
     const booking = bookingRes.rows[0];
 
     if (dbUser.id !== booking.user_id) return res.status(403).json({ error: 'Not your booking' });
+    if (['CANCELLED', 'COMPLETE'].includes(booking.stage)) return res.status(409).json({ error: 'Бронь закрыта' });
     if (!booking.passport_sent) return res.status(400).json({ error: 'Сначала отправьте паспорт' });
     if (booking.docs_sent) return res.status(400).json({ error: 'Документы уже отправлены' });
 
@@ -6329,14 +6361,15 @@ app.post('/api/bookings/:id/documents', requireDocumentUploadEnabled, upload.arr
     );
 
     // Документы отправлены — сделка сдвинулась, отсчёт простоя начинается заново.
-    await pool.query(`
+    const updated = await pool.query(`
       UPDATE bookings
       SET docs_sent = TRUE, docs_sent_at = NOW(), stage = 'DOCS_SENT',
           expires_at = NOW() + ($2::int * INTERVAL '1 hour'),
           reminder_12h_sent = FALSE,
           reminder_6h_sent = FALSE
-      WHERE id = $1
+      WHERE id = $1 AND COALESCE(stage, 'INIT') NOT IN ('CANCELLED', 'COMPLETE')
     `, [req.params.id, BOOKING_HOLD_HOURS]);
+    if (!updated.rowCount) return res.status(409).json({ error: 'Бронь закрыта' });
 
     const userFull = await pool.query('SELECT * FROM users WHERE id = $1', [booking.user_id]);
     const freshBooking = await pool.query('SELECT * FROM bookings WHERE id = $1', [booking.id]);
@@ -6555,6 +6588,10 @@ app.post('/api/bookings/cancel', async (req, res) => {
         [unitId]
       );
       if (activeRes.rows.length === 0) throw { status: 404, msg: 'Активной брони на эту квартиру нет' };
+      if (req.body.expectedBookingId != null && !activeRes.rows.some(booking => booking.id === req.body.expectedBookingId)) {
+        throw { status: 409, msg: 'Бронь изменилась. Обновите шахматку' };
+      }
+      if (activeRes.rows.some(booking => booking.stage === 'COMPLETE')) throw { status: 409, msg: 'По квартире уже подтверждена сделка' };
 
       if (!isManager) {
         const own = activeRes.rows.filter(b => Number(b.user_id) === Number(user.id));
@@ -6570,7 +6607,9 @@ app.post('/api/bookings/cancel', async (req, res) => {
 
       const ids = activeRes.rows.map(b => b.id);
       await client.query(
-        `UPDATE bookings SET stage = 'CANCELLED', cancel_reason = $2 WHERE id = ANY($1::int[])`,
+        `UPDATE bookings SET stage = 'CANCELLED', cancel_reason = $2,
+           sales_amo_release_pending = EXISTS (SELECT 1 FROM projects p WHERE p.id = bookings.project_id AND p.local_inventory)
+         WHERE id = ANY($1::int[])`,
         [ids, isManager ? 'cancelled_by_admin' : 'cancelled_by_agent']
       );
       // Освобождаем квартиру только если других активных броней не осталось.

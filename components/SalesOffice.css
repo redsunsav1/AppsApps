@@ -1,0 +1,72 @@
+.sales-office {
+  --so-ink: #26221e;
+  --so-line: #ded5c8;
+  --so-paper: #fffdf9;
+  --so-soft: #f5eee4;
+  --so-accent: #875b37;
+  min-height: 100dvh;
+  background: var(--so-soft);
+  color: var(--so-ink);
+  font-family: Montserrat, system-ui, sans-serif;
+  font-size: .9rem;
+}
+.so-top { background: var(--so-paper); border-bottom: 1px solid var(--so-line); padding-top: env(safe-area-inset-top, 0px); }
+.so-top-inner, .so-body { width: min(100%, 1220px); margin: 0 auto; padding: 1rem clamp(.85rem, 3vw, 2rem); }
+.so-top-inner, .so-nav, .so-toolbar, .so-actions, .so-metrics { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+.so-top-inner h1 { margin: 0; font-size: clamp(1.25rem, 4vw, 1.8rem); font-weight: 500; }
+.so-refresh { margin-left: auto; }
+.so-body, .so-stack, .so-form { display: grid; gap: .85rem; }
+.so-body { padding-bottom: calc(2.5rem + env(safe-area-inset-bottom, 0px)); }
+.so-nav { border-bottom: 1px solid var(--so-line); padding-bottom: .75rem; }
+.sales-office button, .so-upload {
+  display: inline-flex; align-items: center; justify-content: center; gap: .45rem;
+  border: 1px solid var(--so-line); border-radius: .6rem; padding: .53rem .8rem; min-height: 2.55rem;
+  color: var(--so-ink); background: var(--so-paper); cursor: pointer;
+}
+.sales-office button:hover:not(:disabled), .so-upload:hover { border-color: var(--so-accent); }
+.sales-office button[aria-pressed="true"], .sales-office .so-primary { background: #35291f; color: white; border-color: #35291f; }
+.sales-office button:disabled { opacity: .55; cursor: default; }
+.sales-office .so-icon { width: 2.55rem; padding: .3rem; }
+.sales-office .so-plain { justify-self: start; }
+.so-toolbar label { display: flex; gap: .45rem; align-items: center; }
+.so-toolbar label.so-search { flex: 1 1 15rem; min-width: 0; }
+.so-search input { flex: 1; min-width: 0; }
+.sales-office :is(input:not([type=checkbox], [type=file]), select, textarea) {
+  color: var(--so-ink); background: var(--so-paper); border: 1px solid var(--so-line);
+  border-radius: .48rem; min-height: 2.55rem; padding: .5rem .65rem; font: inherit;
+}
+.sales-office :is(input, button, select, textarea, a):focus-visible { outline: 2px solid var(--so-accent); outline-offset: 2px; }
+.sales-office a { color: #724c2c; text-decoration: underline; overflow-wrap: anywhere; }
+.so-upload { position: relative; }
+.so-upload input { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; }
+.so-upload:focus-within { outline: 2px solid var(--so-accent); outline-offset: 2px; }
+.so-panel { border: 1px solid var(--so-line); border-radius: .9rem; background: var(--so-paper); padding: clamp(.8rem, 2.5vw, 1.25rem); display: grid; gap: .8rem; }
+.so-panel > header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.so-panel h2 { font-weight: 600; font-size: 1.06rem; }
+.so-form label { display: grid; gap: .3rem; }
+.so-form > button, .so-panel > button { justify-self: start; }
+.so-field-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .6rem; }
+.so-form fieldset { border: 1px solid var(--so-line); border-radius: .6rem; padding: .55rem .8rem .8rem; }
+.so-form legend { padding: 0 .35rem; }
+.so-form :is(input, textarea, select) { width: 100%; }
+.so-chip, .so-message { background: #ece1d2; border-radius: .6rem; padding: .65rem .85rem; }
+.so-message button { margin: .4rem; }
+.so-error { color: #882c31; background: #ffe9e8; }
+.so-message ul { list-style: disc inside; }
+.so-list { display: grid; gap: .4rem; }
+.so-list article { display: flex; justify-content: space-between; gap: .7rem; padding-block: .55rem; border-bottom: 1px solid var(--so-line); overflow-wrap: anywhere; }
+.so-list article small { display: block; }
+.so-pricebar input { width: 8rem; }
+.so-board { min-width: 0; }
+.so-floor { display: grid; grid-template-columns: 2.6rem minmax(0, 1fr); gap: .45rem; align-items: start; }
+.so-floor > small { padding-top: .5rem; }
+.so-units { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 8.35rem), 1fr)); gap: .45rem; }
+.so-unit { position: relative; min-width: 0; }
+.so-unit > button { display: grid; justify-content: start; gap: .13rem; text-align: left; width: 100%; padding: .55rem .55rem .55rem .65rem; background: var(--so-status); border-color: transparent; }
+.so-unit > button strong { padding-right: 1rem; overflow-wrap: anywhere; }
+.so-unit > button span, .so-unit > button small { font-size: .75rem; }
+.so-unit > input { position: absolute; right: .55rem; top: .55rem; accent-color: #573b28; }
+.so-metrics i { border-radius: 50%; width: .68rem; height: .68rem; display: inline-block; background: var(--so-status); border: 1px solid #8c826f; }
+.sales-office [data-status=FREE] { --so-status: #e5efdf; }
+.sales-office [data-status=BOOKED] { --so-status: #f4e5be; }
+.sales-office [data-status=SOLD] { --so-status: #e9e0dc; }

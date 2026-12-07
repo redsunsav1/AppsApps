@@ -8,8 +8,9 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "start": "node server.js",
-    "test": "node tests/unit/dealVerification.test.mjs && node tests/unit/botPolling.test.mjs && node tests/unit/bookingConflict.test.mjs && node tests/unit/amoBookingLead.test.mjs && node tests/unit/amoFiles.test.mjs && node tests/unit/profitbase.test.mjs",
-    "test:e2e": "bash tests/e2e/run.sh"
+    "test": "node tests/unit/dealVerification.test.mjs && node tests/unit/botPolling.test.mjs && node tests/unit/bookingConflict.test.mjs && node tests/unit/amoBookingLead.test.mjs && node tests/unit/amoFiles.test.mjs && node tests/unit/profitbase.test.mjs && node tests/unit/salesOffice.test.mjs",
+    "test:e2e": "bash tests/e2e/run.sh",
+    "test:release": "npm run build && npm test && npm run test:e2e"
   },
   "dependencies": {
     "@twa-dev/sdk": "^8.0.2",

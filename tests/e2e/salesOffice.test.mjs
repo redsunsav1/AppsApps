@@ -1,5 +1,14 @@
-import { BASE, db, q, post, get, check, finish } from './helpers.mjs';
+import { BASE, db, q, post, get, check, finish, sign } from './helpers.mjs';
 import { salesAmoConfig, syncSalesAmo } from '../../server/salesAmo.js';
+
+async function writeSales(path, telegramId, body, method = 'POST') {
+  const response = await fetch(BASE + path, {
+    method,
+    headers: { 'Content-Type': 'application/json', 'x-init-data': sign(telegramId) },
+    body: JSON.stringify(body),
+  });
+  return { status: response.status, data: await response.json() };
+}
 
 const admin = 1001;
 const partner = 1002;
@@ -11,27 +20,27 @@ const path = `${endpoint}/sales-e2e`;
 const denied = await get(endpoint, partner);
 check('Партнёр не видит кабинет', denied.status === 403);
 check('Менеджер видит кабинет', (await get(endpoint, staff)).status === 200);
-check('Менеджер не создаёт ЖК', (await post(endpoint, staff, { id: 'sales-e2e', name: 'Тестовый ЖК' })).status === 403);
-check('Администратор создаёт собственный ЖК', (await post(endpoint, admin, { id: 'sales-e2e', name: 'Тестовый ЖК' })).status === 201);
+check('Менеджер не создаёт ЖК', (await writeSales(endpoint, staff, { id: 'sales-e2e', name: 'Тестовый ЖК' })).status === 403);
+check('Администратор создаёт собственный ЖК', (await writeSales(endpoint, admin, { id: 'sales-e2e', name: 'Тестовый ЖК' })).status === 201);
 const fixture = { number: '27', building: 'A', section: '1', floor: '3', rooms: '2', area: '53.2', price: '6000000',
   status: 'FREE', plan_image_url: 'https://example.test/plan.jpg', avito_id: 'existing-27' };
 
-const partial = await post(`${path}/units`, staff, { units: [fixture, { ...fixture, number: '28', price: '' }] });
+const partial = await writeSales(`${path}/units`, staff, { units: [fixture, { ...fixture, number: '28', price: '' }] });
 check('Ошибка CSV не записывает первую строку', partial.status === 400 && (await get(path, staff)).data?.units?.length === 0);
-const create = await post(`${path}/units`, staff, { units: [fixture, { ...fixture, number: '28', avito_id: '' }] });
+const create = await writeSales(`${path}/units`, staff, { units: [fixture, { ...fixture, number: '28', avito_id: '' }] });
 check('Менеджер загружает квартиры', create.status === 201 && create.data?.count === 2, create);
 let { project, units } = (await get(path, staff)).data;
 let unit = units.find(row => row.number === '27');
 
 const batch = { units: [{ id: unit.id, revision: unit.revision, price: '6100000' }] };
-const price = await post(`${path}/prices`, staff, batch, 'PATCH');
+const price = await writeSales(`${path}/prices`, staff, batch, 'PATCH');
 check('Массовая правка записывает цену и аудит', price.status === 200 &&
   Number((await q('SELECT price FROM units WHERE id = $1', [unit.id]))[0]?.price) === 6100000 &&
   (await q("SELECT 1 FROM audit_log WHERE action = 'sales.prices_updated' AND target_id = 'sales-e2e'")).length === 1, price);
-check('Устаревшая версия цены отклоняется', (await post(`${path}/prices`, staff, batch, 'PATCH')).status === 409);
+check('Устаревшая версия цены отклоняется', (await writeSales(`${path}/prices`, staff, batch, 'PATCH')).status === 409);
 
 unit = (await get(path, staff)).data.units.find(row => row.number === '27');
-const book = () => post(`${path}/units/${unit.id}/book`, staff,
+const book = () => writeSales(`${path}/units/${unit.id}/book`, staff,
   { revision: unit.revision, buyerName: 'Покупатель', buyerPhone: '+79990001122' });
 const results = await Promise.all([book(), book()]);
 check('Из двух одновременных запросов создаётся одна бронь', results.map(item => item.status).sort().join() === '201,409', results);
@@ -40,7 +49,7 @@ check('Клуб видит ту же бронь', (await get('/api/units/sales-e
 
 const settings = { description: 'Квартира & парк', propertyRights: 'Застройщик', images: [],
   buildings: [{ name: 'A', developmentId: '12345', address: 'Астрахань, корпус А', floors: 10 }] };
-const configure = await post(`${path}/feed`, admin, { settings, publish: true, revision: project.revision }, 'PUT');
+const configure = await writeSales(`${path}/feed`, admin, { settings, publish: true, revision: project.revision }, 'PUT');
 check('Фид публикует только свободную квартиру', configure.status === 200 && configure.data?.count === 1, configure);
 const publicUrl = BASE + '/feeds/avito/sales-e2e.xml';
 check('В публичном XML нет забронированной квартиры', !(await (await fetch(publicUrl)).text()).includes('existing-27'));
@@ -64,7 +73,7 @@ check('Фид не раскрывает телефон покупателя', !(
 await q("INSERT INTO projects (id, name, feed_url) VALUES ('sales-legacy', 'Тестовый внешний ЖК', 'https://example.test/old.xml')");
 await q("INSERT INTO units (id, project_id, number, status) VALUES ('legacy-flat', 'sales-legacy', '1', 'BOOKED')");
 const legacyBefore = (await get(`${endpoint}/sales-legacy`, staff)).data.project;
-const draft = await post(`${endpoint}/sales-legacy/feed`, admin, {
+const draft = await writeSales(`${endpoint}/sales-legacy/feed`, admin, {
   settings: { ...settings, listingIds: [{ unitId: 'legacy-flat', adId: 'legacy-ad' }] },
   publish: false, revision: legacyBefore.revision,
 }, 'PUT');
@@ -73,11 +82,11 @@ check('Черновик нового фида можно подготовить 
 const oldReview = (await get(`${endpoint}/sales-legacy/takeover`, admin)).data;
 check('Сверка показывает ручной резерв', oldReview.enabled && oldReview.counts.manualHolds === 1, oldReview);
 await q("UPDATE units SET price = 6200000 WHERE id = 'legacy-flat'");
-const stale = await post(`${endpoint}/sales-legacy/takeover`, admin, { confirm: true, fingerprint: oldReview.fingerprint });
+const stale = await writeSales(`${endpoint}/sales-legacy/takeover`, admin, { confirm: true, fingerprint: oldReview.fingerprint });
 check('После правки квартиры прежняя сверка не разрешает переключение', stale.status === 409, stale);
 const freshReview = (await get(`${endpoint}/sales-legacy/takeover`, admin)).data;
 check('Миграция действующего ЖК сохраняет прежний ID и статус',
-  (await post(`${endpoint}/sales-legacy/takeover`, admin, { confirm: true, fingerprint: freshReview.fingerprint })).status === 200 &&
+  (await writeSales(`${endpoint}/sales-legacy/takeover`, admin, { confirm: true, fingerprint: freshReview.fingerprint })).status === 200 &&
   (await get(`${endpoint}/sales-legacy`, staff)).data?.units?.[0]?.id === 'legacy-flat' &&
   (await q("SELECT status FROM units WHERE id = 'legacy-flat'"))[0]?.status === 'BOOKED');
 check('Внешний импорт не может перезаписать переведённый ЖК',

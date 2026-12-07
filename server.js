@@ -17,6 +17,7 @@ import { createPollingStatus, startTelegramPolling, startMaxPolling } from './se
 import { formatBookingConflictAlert, CONFLICT_IGNORED_STAGES } from './server/bookingConflict.js';
 import { isLeadOnBookingEnabled, isCloseReleasedEnabled, AMO_STATUS_CLOSED_LOST, buildLeadContacts, buildLeadName, preliminaryLeadNote, releasedLeadNote } from './server/amoBookingLead.js';
 import { initSalesOffice, registerSalesOffice } from './server/salesOffice.js';
+import { initSalesAccess, registerSalesAccess } from './server/salesAccess.js';
 import { salesAmoConfig, syncSalesAmo } from './server/salesAmo.js';
 import { createProfitbaseClient } from './server/profitbase.js';
 import { ensurePrizeSchema, seedPrizeCatalog, publicProduct } from './server/prizes.js';
@@ -360,7 +361,9 @@ function readCookie(req, name) {
   const raw = String(req.get('cookie') || '');
   for (const part of raw.split(';')) {
     const [key, ...value] = part.trim().split('=');
-    if (key === name) return decodeURIComponent(value.join('='));
+    if (key === name) {
+      try { return decodeURIComponent(value.join('=')); } catch { return ''; }
+    }
   }
   return '';
 }
@@ -386,6 +389,14 @@ app.use((req, res, next) => {
   }
   next();
 });
+app.get(['/sales-office', '/sales-office.html'], (_req, res) => {
+  res.set('Content-Security-Policy', "frame-ancestors 'none'");
+  res.set('X-Frame-Options', 'DENY');
+  res.set('Cache-Control', 'no-store');
+  res.set('X-Robots-Tag', 'noindex, nofollow');
+  res.sendFile(path.join(__dirname, 'dist', 'sales-office.html'));
+});
+
 // Статика: кэш 7 дней для ассетов, 0 для index.html (всегда свежий)
 app.use(express.static(path.join(__dirname, 'dist'), {
   maxAge: '7d',
@@ -1542,6 +1553,7 @@ const initDb = async () => {
     await pool.query('CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log (actor_user_id);');
     await pool.query('CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log (action);');
     await initSalesOffice(pool);
+    await initSalesAccess(pool);
 
     // Обновляем developer_name для известных проектов
     await pool.query(`UPDATE projects SET developer_name = 'ООО СЗ «ХОРОШОЗДЕСЬ»' WHERE id = 'mnh' AND developer_name IS NULL`);
@@ -4227,14 +4239,19 @@ app.post('/api/admin/user-orders', async (req, res) => {
 const getSalesAmoConfig = () => salesAmoConfig();
 const runSalesAmo = () => syncSalesAmo(pool, getSalesAmoConfig());
 cron.schedule('* * * * *', () => runSalesAmo().catch(error => console.error('Sales amoCRM:', error.message)));
+registerSalesAccess(app, {
+  pool, transaction: withTransaction, readCookie, audit: logAudit, pinOk: adminPinOk,
+  pinRequired: () => Boolean(process.env.ADMIN_PIN),
+  ownerId: () => String(process.env.ADMIN_TELEGRAM_ID || '').trim(),
+  findActor: id => findUserByIdentity('telegram', id),
+  limitStart: rateLimit(10 * 60 * 1000, 8), limitVerify: rateLimit(10 * 60 * 1000, 25),
+  sendCode: (id, code) => notifyUserTelegram(id, `Код входа в кабинет продаж: <b>${code}</b>\nКод действует 10 минут. Введите его только на partnerbuild.ru.`),
+});
 registerSalesOffice(app, {
   pool, transaction: withTransaction, audit: logAudit, getAmoConfig: getSalesAmoConfig, syncAmo: runSalesAmo,
   createBookingLead: createPreliminaryAmoLead, holdHours: BOOKING_HOLD_HOURS,
   getAmoStatusName: id => amocrmStatusNames[id] || null,
-  authorize: async req => {
-    const actor = await resolveDbUser(req.get('x-init-data') || '');
-    return isStaff(actor) && adminPinOk(req) ? actor : null;
-  },
+  authorize: req => req.salesAccess?.actor,
 });
 
 app.get('/api/projects', requireRegisteredRequest, async (req, res) => {
@@ -6571,16 +6588,16 @@ app.post('/api/bookings/all', async (req, res) => {
 // паспорт ещё не ушёл застройщику. Это выход из ситуации, когда бронь создалась,
 // а отправка паспорта сорвалась: раньше квартира висела заблокированной 72 часа,
 // и распутать это мог только админ.
-app.post('/api/bookings/cancel', async (req, res) => {
+async function cancelBooking(req, res) {
   try {
     const { initData, unitId } = req.body;
     if (!unitId) return res.status(400).json({ error: 'unitId required' });
 
-    const user = await resolveDbUser(initData);
+    const user = req.salesAccess?.actor || await resolveDbUser(initData);
     if (!user) return res.status(401).json({ error: 'Invalid signature' });
 
     // Без PIN админ действует в правах обычного риелтора (может снять только свою бронь)
-    const isManager = !!(user.is_admin || user.can_manage_bookings) && adminPinOk(req);
+    const isManager = Boolean(req.salesAccess) || (!!(user.is_admin || user.can_manage_bookings) && adminPinOk(req));
 
     const outcome = await withTransaction(async (client) => {
       const activeRes = await client.query(
@@ -6639,7 +6656,9 @@ app.post('/api/bookings/cancel', async (req, res) => {
     console.error('Cancel booking error:', e);
     res.status(500).json({ error: 'Server error' });
   }
-});
+}
+app.post('/api/bookings/cancel', cancelBooking);
+app.post('/api/sales/bookings/cancel', cancelBooking);
 
 // =============================================
 // ПОЛИТИКА ОБРАБОТКИ ПДн

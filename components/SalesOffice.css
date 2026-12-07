@@ -70,3 +70,12 @@
 .sales-office [data-status=FREE] { --so-status: #e5efdf; }
 .sales-office [data-status=BOOKED] { --so-status: #f4e5be; }
 .sales-office [data-status=SOLD] { --so-status: #e9e0dc; }
+
+body { margin: 0; }
+.sales-office *, .sales-office *::before, .sales-office *::after { box-sizing: border-box; }
+.sales-office :is(button, input, select, textarea) { font: inherit; }
+.so-centered { display: grid; place-items: center; padding: 1.5rem; }
+.so-login { width: min(100%, 430px); padding: 2rem; }
+.so-login h1 { margin: 0; font-size: 1.5rem; font-weight: 500; }
+.so-login p { line-height: 1.5; }
+.so-access-list { list-style: none; margin: 0; padding: 0; }

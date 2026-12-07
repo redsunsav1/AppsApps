@@ -8,7 +8,6 @@ import EventCalendar from './components/tools/EventCalendar';
 import MortgageCalc from './components/tools/MortgageCalc';
 import SectionsHub, { SectionView } from './components/SectionsHub';
 import { AdminPanel } from './components/AdminPanel';
-import { SalesOffice } from './components/SalesOffice';
 import { UserProfile, DailyQuest, ConstructionUpdate, ShopItem, ProjectStat, CurrencyType, ProjectData, MortgageProgram, Mission } from './types';
 import React, { useState, useEffect } from 'react';
 import { User, Newspaper, ShoppingBag, Grid3X3, LayoutGrid, ArrowLeft, Settings } from 'lucide-react';
@@ -46,7 +45,6 @@ const App: React.FC = () => {
   const [isChessboardOpen, setIsChessboardOpen] = useState(false);
   const [news, setNews] = useState<any[]>([]);
   const [isAdminModalOpen, setIsAdminModalOpen] = useState(false);
-  const [salesOfficeOpen, setSalesOfficeOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<any>(null);
   const [regName, setRegName] = useState('');
   const [regPhone, setRegPhone] = useState('');
@@ -638,16 +636,6 @@ const App: React.FC = () => {
     </div>
   );
 
-  const canOpenSales = user.is_admin || user.can_manage_bookings;
-  if (salesOfficeOpen && canOpenSales) {
-    return <SalesOffice close={() => setSalesOfficeOpen(false)} onCatalogChanged={() => { void fetchProjects(); }} />;
-  }
-  const staffSalesEntry = canOpenSales && (
-    <button onClick={() => setSalesOfficeOpen(true)} className="mt-4 rounded-xl bg-brand-black px-4 py-3 text-white">
-      Кабинет продаж
-    </button>
-  );
-
   // --- WAIT-LIST: Ожидание одобрения ---
   if (approvalStatus === 'pending' || user.approval_status === 'pending') {
     return (
@@ -664,7 +652,6 @@ const App: React.FC = () => {
           </div>
         </div>
         {linkCodeBlock}
-        {staffSalesEntry}
       </div>
     );
   }
@@ -687,7 +674,6 @@ const App: React.FC = () => {
         >
           Подать заявку повторно
         </button>
-        {staffSalesEntry}
       </div>
     );
   }
@@ -753,7 +739,6 @@ const App: React.FC = () => {
           <button onClick={handleRegistration} disabled={isSubmitting || !regPhone || !regCompany || !regName || !consentPd} className="w-full py-4 bg-brand-black text-white rounded-xl font-bold text-lg mt-4 active:scale-95 transition-transform disabled:opacity-50 disabled:scale-100">{isSubmitting ? 'Отправка...' : 'Подать заявку'}</button>
         </div>
         {linkCodeBlock}
-        {staffSalesEntry}
         {/* Модалка политики конфиденциальности */}
         {showPrivacyPolicy && (
           <div className="fixed inset-0 z-[200] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setShowPrivacyPolicy(false)}>
@@ -816,8 +801,7 @@ const App: React.FC = () => {
         </div>
       );
     }
-    return <SectionsHub onNavigate={handleSectionNavigate}
-      onOpenSales={canOpenSales ? () => setSalesOfficeOpen(true) : undefined} />;
+    return <SectionsHub onNavigate={handleSectionNavigate} />;
   };
 
   return (

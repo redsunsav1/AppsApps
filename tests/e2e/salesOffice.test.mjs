@@ -103,7 +103,7 @@ check('Массовая правка записывает цену и аудит
 check('Устаревшая версия цены отклоняется', (await writeSales(`${path}/prices`, batch, 'PATCH')).status === 409);
 
 unit = (await readSales(path)).data.units.find(row => row.number === '27');
-const book = () => writeSales(`${path}/units/${unit.id}/book`, staff,
+const book = () => writeSales(`${path}/units/${unit.id}/book`,
   { revision: unit.revision, buyerName: 'Покупатель', buyerPhone: '+79990001122' });
 const results = await Promise.all([book(), book()]);
 check('Из двух одновременных запросов создаётся одна бронь', results.map(item => item.status).sort().join() === '201,409', results);

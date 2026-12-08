@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { ArrowLeft, Building2, Download, Grid3X3, Inbox, Link2, Plus, RefreshCw, Search, X } from 'lucide-react';
-import { getAuthData, saveAdminPin } from '../utils/auth';
-import { confirmDialog } from '../utils/dialog';
+import { Building2, Download, Grid3X3, Inbox, Link2, Plus, RefreshCw, Search, X } from 'lucide-react';
+import { salesApi as api, SalesError } from '../utils/salesApi';
 import { catalogColumns, parseCatalogCsv, type CatalogRow } from '../utils/salesCsv';
 import './SalesOffice.css';
 
@@ -46,20 +45,6 @@ const unitFields = [
   ['rooms', 'Комнаты (0 для студии)'], ['area', 'Площадь, м²'], ['price', 'Цена, ₽'],
   ['plan_image_url', 'Ссылка на планировку'], ['avito_id', 'ID объявления Авито'],
 ] as const;
-
-class SalesError extends Error {
-  constructor(message: string, readonly status: number) { super(message); }
-}
-
-async function api<T = unknown>(path: string, method = 'GET', body?: unknown): Promise<T> {
-  const response = await fetch(path, {
-    method, headers: { 'x-init-data': getAuthData(), 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const result = await response.json().catch(() => null);
-  if (!response.ok) throw new SalesError(result?.error || 'Не удалось выполнить запрос', response.status);
-  return result;
-}
 
 function download(name: string, content: string, type: string) {
   const url = URL.createObjectURL(new Blob([content], { type }));
@@ -180,7 +165,7 @@ function FeedEditor({ project, units, canConfigure, busy, save, load, preview }:
         {editable && <button disabled={busy} className="so-primary">{project.avito_published ? 'Сохранить изменения' : 'Сохранить черновик'}</button>}
         <button disabled={busy} type="button" onClick={load}>Проверить сохранённую выгрузку</button>
         {editable && project.local_inventory && <button disabled={busy} type="button" onClick={async () => {
-          if (await confirmDialog(project.avito_published ? 'Отключить публичную ссылку фида?' : 'Открыть XML-фид по публичной ссылке?')) {
+          if (window.confirm(project.avito_published ? 'Отключить публичную ссылку фида?' : 'Открыть XML-фид по публичной ссылке?')) {
             save(collectSettings(), !project.avito_published);
           }
         }}>{project.avito_published ? 'Отключить фид' : 'Опубликовать'}</button>}
@@ -234,7 +219,9 @@ function IntakePanel({ data, busy, refresh, offset, page, search, setSearch }: {
   </div>;
 }
 
-export function SalesOffice({ close, onCatalogChanged }: { close: () => void; onCatalogChanged: () => void }) {
+export function SalesOffice({ onLogout, onSessionExpired, onAccess }: {
+  onLogout: () => void; onSessionExpired: () => void; onAccess?: () => void;
+}) {
   const [tab, setTab] = useState<Tab>('catalog');
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState('');
@@ -257,8 +244,6 @@ export function SalesOffice({ close, onCatalogChanged }: { close: () => void; on
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [needPin, setNeedPin] = useState(false);
-  const [pin, setPin] = useState('');
 
   const base = `/api/sales/projects/${encodeURIComponent(projectId)}`;
   const project = detail?.project.id === projectId ? detail.project : undefined;
@@ -266,7 +251,7 @@ export function SalesOffice({ close, onCatalogChanged }: { close: () => void; on
   const editable = Boolean(project?.local_inventory && !project.is_archived);
   const report = (failure: unknown) => {
     setError(failure instanceof Error ? failure.message : 'Не удалось выполнить запрос');
-    if (failure instanceof SalesError && failure.status === 403) setNeedPin(true);
+    if (failure instanceof SalesError && failure.status === 401) onSessionExpired();
   };
   const refresh = () => { setReload(value => value + 1); setListReload(value => value + 1); setPreview(undefined); };
   const update = async (task: () => Promise<unknown>, message: string, changed = true) => {
@@ -274,7 +259,7 @@ export function SalesOffice({ close, onCatalogChanged }: { close: () => void; on
     try {
       await task();
       if (message) setNotice(message);
-      if (changed) { refresh(); onCatalogChanged(); }
+      if (changed) refresh();
     } catch (failure) { report(failure); }
     finally { setBusy(false); }
   };
@@ -285,7 +270,6 @@ export function SalesOffice({ close, onCatalogChanged }: { close: () => void; on
       if (!current) return;
       setProjects(result.projects);
       setCanConfigure(result.canConfigure);
-      setNeedPin(false);
       setProjectId(previous => previous || result.projects.find(item => !item.is_archived)?.id || result.projects[0]?.id || '');
     }).catch(failure => { if (current) report(failure); });
     return () => { current = false; };
@@ -347,7 +331,7 @@ export function SalesOffice({ close, onCatalogChanged }: { close: () => void; on
       const unit = units.find(item => item.id === change.id)!;
       return `№${unit.number} · ${money.format(Number(unit.price))} → ${money.format(change.price)} ₽`;
     });
-    if (!await confirmDialog([`Изменить цены для ${changes.length} квартир?`, ...examples].join('\n'))) return;
+    if (!window.confirm([`Изменить цены для ${changes.length} квартир?`, ...examples].join('\n'))) return;
     void update(async () => {
       await api(`${base}/prices`, 'PATCH', { units: changes });
       setSelected([]); setPriceDelta('');
@@ -356,20 +340,12 @@ export function SalesOffice({ close, onCatalogChanged }: { close: () => void; on
 
   return <main className="sales-office">
     <header className="so-top"><div className="so-top-inner">
-      <button className="so-icon" onClick={close} aria-label="Вернуться в приложение"><ArrowLeft size={22} /></button>
       <h1>Кабинет продаж</h1>
       <button className="so-icon so-refresh" type="button" onClick={refresh} disabled={busy} aria-label="Обновить"><RefreshCw size={19} /></button>
+      {onAccess && <button type="button" onClick={onAccess}>Доступы</button>}
+      <button type="button" onClick={onLogout}>Выйти</button>
     </div></header>
     <div className="so-body">
-      {needPin ? <form className="so-panel so-form" onSubmit={event => {
-        event.preventDefault();
-        saveAdminPin(pin.trim()); setPin(''); setError(''); refresh();
-      }}>
-        <h2>Доступ отдела продаж</h2>
-        <label>PIN<input required type="password" value={pin} onChange={event => setPin(event.target.value)} /></label>
-        {error && <p role="alert" className="so-error">{error}</p>}
-        <button className="so-primary">Войти</button>
-      </form> : <>
         <nav className="so-nav" aria-label="Кабинет продаж">
           <button aria-pressed={tab === 'catalog'} onClick={() => setTab('catalog')}><Grid3X3 size={17} /> Шахматка</button>
           <button aria-pressed={tab === 'inbox'} onClick={() => setTab('inbox')}><Inbox size={17} /> Входящие</button>
@@ -424,9 +400,9 @@ export function SalesOffice({ close, onCatalogChanged }: { close: () => void; on
                     if (review.blockers.length) throw new Error(review.blockers.join('. '));
                     const summary = `Квартир: ${review.counts.total}. Свободно: ${review.counts.free}, в брони: ${review.counts.booked}, продано: ${review.counts.sold}. Ручных резервов: ${review.counts.manualHolds}.`;
                     if (!review.enabled) { setNotice(`${summary} Переключение ЖК ещё выключено.`); return; }
-                    if (!await confirmDialog(`${summary}\n\nПереключить «${project.name}» на свой каталог и отключить входящий фид?`)) return;
+                    if (!window.confirm(`${summary}\n\nПереключить «${project.name}» на свой каталог и отключить входящий фид?`)) return;
                     await api(`${base}/takeover`, 'POST', { confirm: true, fingerprint: review.fingerprint });
-                    refresh(); onCatalogChanged(); setNotice('Свой каталог включён');
+                    refresh(); setNotice('Свой каталог включён');
                   }, '', false);
                 }}>Сверить каталог перед переходом</button>}
               </div>}
@@ -475,9 +451,9 @@ export function SalesOffice({ close, onCatalogChanged }: { close: () => void; on
                   setEditing(undefined);
                 }, 'Бронь создана')}
                 release={async () => {
-                  if (!editUnit || !await confirmDialog(`Снять бронь с квартиры №${editUnit.number}?`)) return;
+                  if (!editUnit || !window.confirm(`Снять бронь с квартиры №${editUnit.number}?`)) return;
                   void update(async () => {
-                    await api('/api/bookings/cancel', 'POST', { initData: getAuthData(), unitId: editUnit.id, expectedBookingId: editUnit.booking_id });
+                    await api('/api/sales/bookings/cancel', 'POST', { unitId: editUnit.id, expectedBookingId: editUnit.booking_id });
                     setEditing(undefined);
                   }, 'Бронь снята');
                 }} />}
@@ -513,7 +489,6 @@ export function SalesOffice({ close, onCatalogChanged }: { close: () => void; on
             </>}
           </>}
         </>}
-      </>}
     </div>
   </main>;
 }
